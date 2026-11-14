@@ -1,6 +1,6 @@
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from app.core.security import validate_password, validate_username
 
@@ -72,3 +72,25 @@ class ChangePasswordRequest(BaseModel):
         if self.old_password == self.new_password:
             raise ValueError("new password must differ from old password")
         return self
+
+
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=4000)
+    docIds: list[StrictInt] | None = None
+    topK: StrictInt = Field(default=8, ge=1, le=20)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ExtractRequest(BaseModel):
+    docIds: list[StrictInt] | None = None
+    dimKeys: list[str] | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class RetryExtractionRequest(BaseModel):
+    dimKeys: list[str] | None = None
+    forceRefresh: bool = False
+
+    model_config = ConfigDict(extra="forbid")
