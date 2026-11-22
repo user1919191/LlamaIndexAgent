@@ -1,6 +1,5 @@
 from typing import Any
 
-from fastapi import Request
 from fastapi.responses import JSONResponse
 
 
@@ -12,9 +11,8 @@ class AppError(Exception):
         self.details = details or {}
 
 
-def error_response(error: AppError, request: Request) -> JSONResponse:
+def error_response(error: AppError) -> JSONResponse:
     return JSONResponse(
         status_code=error.status_code,
         content={"code": error.code, "message": error.message, "details": error.details},
-        headers={"X-Trace-Id": request.state.trace_id},
     )

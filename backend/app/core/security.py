@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta, timezone
-import hashlib
 import unicodedata
 from uuid import uuid4
 
@@ -67,7 +66,3 @@ def decode_access_token(token: str) -> dict:
     if not payload.get("sub") or "token_version" not in payload:
         raise AppError(401, 40101, "未认证")
     return payload
-
-
-def username_digest(normalized_username: str) -> str:
-    return hashlib.sha256(normalized_username.encode("utf-8")).hexdigest()[:16]
