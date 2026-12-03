@@ -4,12 +4,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    semantic_chunker_model: str = 'qwen-plus'
-    semantic_chunker_prompt_version: str = 'v1'
-    semantic_chunker_max_chars: int = 80000
     max_pdf_pages: int = 500
+    min_pdf_text_chars: int = 100
     app_env: str = "dev"
-    database_url: str = ""
+    database_url: str = "mysql+pymysql://root:root123@127.0.0.1:3306/literature_agent?charset=utf8mb4"
 
 
     jwt_secret: str = "change-me"
