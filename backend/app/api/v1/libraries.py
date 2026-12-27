@@ -8,6 +8,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -18,13 +19,19 @@ from app.dependencies import get_current_user
 from app.models.library import Category, Dimension, Document, Extraction, Library, Task
 from app.models.user import User
 from app.schemas import ExtractRequest, RetryExtractionRequest, SearchRequest
-from app.services.indexing import get_collection, search as vector_search
-from app.services.parse_artifacts import read_artifacts
+from app.services.indexing import indexed_chunk_count, search as vector_search
+from app.services.parse_artifacts import read_document_text
+from app.services.pdf_parser import ParseMode
+from app.services.providers.catalog import validate_ref
 from app.services.jobs import create_task
 from app.api.v1.comparison_reviews import mark_stale
 
 
 router = APIRouter(tags=['libraries', 'documents', 'tasks'])
+
+
+class ReparseRequest(BaseModel):
+    parseMode: ParseMode | None = None
 
 
 def _owned_library(db: Session, library_id: int, user_id: int) -> Library:
@@ -42,7 +49,7 @@ def _owned_document(db: Session, doc_id: int, user_id: int) -> Document:
 
 
 def _document_dict(document: Document) -> dict:
-    return {'id': document.id, 'libraryId': document.library_id, 'filename': document.filename, 'title': document.title, 'authors': document.authors, 'year': document.year, 'pageCount': document.page_count, 'textChars': document.text_chars, 'status': document.status, 'indexReady': bool(document.index_ready), 'errorMessage': document.error_message, 'createdAt': document.created_at.isoformat() if document.created_at else None}
+    return {'id': document.id, 'libraryId': document.library_id, 'filename': document.filename, 'title': document.title, 'authors': document.authors, 'year': document.year, 'pageCount': document.page_count, 'textChars': document.text_chars, 'status': document.status, 'indexReady': bool(document.index_ready), 'qaReady': bool(document.parse_version and document.parse_artifact_path), 'errorMessage': document.error_message, 'createdAt': document.created_at.isoformat() if document.created_at else None}
 
 
 def _document_artifacts(db: Session, document: Document) -> tuple[list[dict], list[dict]]:
@@ -53,8 +60,7 @@ def _document_artifacts(db: Session, document: Document) -> tuple[list[dict], li
         with open(document.file_path, 'rb') as source:
             if hashlib.file_digest(source, 'sha256').hexdigest() != document.file_hash:
                 raise ValueError('Source PDF hash mismatch')
-        return read_artifacts(library.user_id, document.library_id, document.id,
-                              document.parse_version, document.parse_artifact_path, document.file_hash)
+        return read_document_text(db, library.user_id, document)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise AppError(409, 40901, 'Parse artifacts are unavailable; reparse the document') from exc
 
@@ -98,7 +104,8 @@ def get_library(library_id: int, db: Session = Depends(get_db), user: User = Dep
 
 
 @router.post('/libraries/{library_id}/documents', status_code=status.HTTP_202_ACCEPTED)
-async def upload_documents(library_id: int, files: list[UploadFile] = File(...), category_id: int | None = Form(None), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+async def upload_documents(library_id: int, files: list[UploadFile] = File(...), category_id: int | None = Form(None),
+                           parseMode: ParseMode | None = Form(None), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _owned_library(db, library_id, user.id)
     if category_id is not None and db.scalar(select(Category.id).where(Category.id == category_id, Category.library_id == library_id)) is None:
         raise AppError(404, 40401, 'Category not found')
@@ -165,7 +172,8 @@ async def upload_documents(library_id: int, files: list[UploadFile] = File(...),
             temporary.unlink(missing_ok=True)
             if 'document' in locals():
                 del document
-    task = create_task(db, library_id, 'ANALYZE', new_ids, {'userId': user.id}) if new_ids else None
+    options = {'userId': user.id, **({'parseMode': parseMode} if parseMode else {})}
+    task = create_task(db, library_id, 'ANALYZE', new_ids, options) if new_ids else None
     return {'code': 0, 'message': 'accepted', 'data': {'items': [_document_dict(item) if isinstance(item, Document) else item for item in accepted], 'rejected': rejected, 'taskId': task.id if task else None}}
 
 
@@ -233,7 +241,7 @@ def list_dimensions(library_id: int, db: Session = Depends(get_db), user: User =
 def replace_dimensions(library_id: int, payload: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _owned_library(db, library_id, user.id)
     items = payload.get('items')
-    if not isinstance(items, list) or not items or len(items) > 8:
+    if not isinstance(items, list) or not items or len(items) > 8 or any(not isinstance(item, dict) for item in items):
         raise AppError(400, 40001, 'Dimensions must contain between 1 and 8 items')
     keys = [str(item.get('key') or '').strip() for item in items]
     if any(not re.fullmatch(r'[a-z][a-z0-9_]{0,31}', key) for key in keys) or len(keys) != len(set(keys)):
@@ -274,17 +282,32 @@ def preview_document(doc_id: int, db: Session = Depends(get_db), user: User = De
 @router.get('/documents/{doc_id}/parse-status')
 def parse_status(doc_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     document = _owned_document(db, doc_id, user.id)
-    return {'code': 0, 'message': 'ok', 'data': {'status': document.status, 'pageCount': document.page_count, 'textChars': document.text_chars, 'parseVersion': document.parse_version, 'errorCode': document.parse_error_code}}
+    page_info = []
+    if document.parse_version and document.parse_artifact_path:
+        try:
+            pages, _ = _document_artifacts(db, document)
+            page_info = [{key: page.get(key) for key in ('page', 'method', 'quality', 'qualityNote', 'requestedMode')}
+                         for page in pages]
+        except AppError:
+            pass
+    methods = {page['method'] or 'PYMUPDF' for page in page_info}
+    return {'code': 0, 'message': 'ok', 'data': {'status': document.status, 'pageCount': document.page_count,
+            'textChars': document.text_chars, 'parseVersion': document.parse_version, 'errorCode': document.parse_error_code,
+            'qaReady': bool(page_info), 'pages': page_info,
+            'requestedMode': page_info[0]['requestedMode'] if page_info else None,
+            'actualMode': 'MIXED' if len(methods) > 1 else next(iter(methods), None)}}
 
 
 @router.post('/documents/{doc_id}/reparse', status_code=status.HTTP_202_ACCEPTED)
-def reparse_document(doc_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def reparse_document(doc_id: int, payload: ReparseRequest | None = None,
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     document = _owned_document(db, doc_id, user.id)
     for task in db.scalars(select(Task).where(Task.library_id == document.library_id,
                            Task.status.in_(['PENDING', 'RUNNING']))):
         if doc_id in (task.payload or {}).get('docIds', []):
             raise AppError(409, 40901, 'Document already has an active task')
-    task = create_task(db, document.library_id, 'REPARSE', [doc_id], {'userId': user.id})
+    options = {'userId': user.id, **({'parseMode': payload.parseMode} if payload and payload.parseMode else {})}
+    task = create_task(db, document.library_id, 'REPARSE', [doc_id], options)
     return {'code': 0, 'message': 'accepted', 'data': {'taskId': task.id, 'docId': doc_id}}
 
 
@@ -294,7 +317,11 @@ def get_extraction(doc_id: int, db: Session = Depends(get_db), user: User = Depe
     extraction = db.scalar(select(Extraction).where(Extraction.document_id == doc_id))
     dimensions = db.scalars(select(Dimension).where(Dimension.library_id == document.library_id).order_by(Dimension.sort_no)).all()
     allowed = {item.dim_key for item in dimensions}
-    return {'code': 0, 'message': 'ok', 'data': {'data': {key: value for key, value in (extraction.data or {}).items() if key in allowed} if extraction else {}, 'editedFields': [key for key in (extraction.edited_fields or []) if key in allowed] if extraction else [], 'dimensions': [{'key': item.dim_key, 'label': item.label} for item in dimensions]}}
+    fields = {key: value for key, value in (extraction.data or {}).items() if key in allowed} if extraction else {}
+    for key, value in fields.items():
+        if value.get('parseVersion') and value['parseVersion'] != document.parse_version:
+            fields[key] = {**value, 'verified': False, 'needs_review': True, 'matchStatus': 'SOURCE_CHANGED'}
+    return {'code': 0, 'message': 'ok', 'data': {'data': fields, 'editedFields': [key for key in (extraction.edited_fields or []) if key in allowed] if extraction else [], 'dimensions': [{'key': item.dim_key, 'label': item.label} for item in dimensions]}}
 
 
 @router.patch('/documents/{doc_id}/extraction')
@@ -317,7 +344,8 @@ def patch_extraction(doc_id: int, payload: dict, db: Session = Depends(get_db), 
         value = item['value']
         if not isinstance(value, str) or not value.strip() or len(value) > 4000:
             raise AppError(400, 40001, 'Field value must contain 1 to 4000 characters')
-        values[key] = {**(values.get(key) or {}), 'value': value, 'source': 'manual'}
+        values[key] = {**(values.get(key) or {}), 'value': value, 'source': 'manual',
+                       'verified': False, 'needs_review': True}
         edited.add(key)
     extraction.data = values
     extraction.edited_fields = sorted(edited)
@@ -331,7 +359,8 @@ def retry_extraction(doc_id: int, payload: RetryExtractionRequest | None = None,
     document = _owned_document(db, doc_id, user.id)
     options = payload.model_dump(exclude_none=True) if payload else {}
     _validate_dim_keys(db, document.library_id, options.get('dimKeys'))
-    task = create_task(db, document.library_id, 'EXTRACT', [doc_id], {'userId': user.id, 'dimKeys': options.get('dimKeys'), 'forceRefresh': options.get('forceRefresh', False)})
+    validate_ref(options.get('modelRef'))
+    task = create_task(db, document.library_id, 'EXTRACT', [doc_id], {'userId': user.id, **options})
     return {'code': 0, 'message': 'accepted', 'data': {'taskId': task.id}}
 
 
@@ -340,6 +369,7 @@ def extract_library(library_id: int, payload: ExtractRequest, db: Session = Depe
     _owned_library(db, library_id, user.id)
     payload = payload.model_dump(exclude_none=True)
     _validate_dim_keys(db, library_id, payload.get('dimKeys'))
+    validate_ref(payload.get('modelRef'))
     doc_ids = payload.get('docIds')
     if doc_ids is None:
         doc_ids = db.scalars(select(Document.id).where(Document.library_id == library_id, Document.status.in_(['PARSED', 'EXTRACTED', 'READY']))).all()
@@ -351,7 +381,8 @@ def extract_library(library_id: int, payload: ExtractRequest, db: Session = Depe
     owned = db.scalars(select(Document.id).where(Document.library_id == library_id, Document.id.in_(doc_ids))).all()
     if set(owned) != set(doc_ids):
         raise AppError(404, 40401, 'One or more documents were not found')
-    task = create_task(db, library_id, 'EXTRACT', doc_ids, {'userId': user.id, 'dimKeys': payload.get('dimKeys')})
+    task = create_task(db, library_id, 'EXTRACT', doc_ids, {'userId': user.id,
+                           **{key: value for key, value in payload.items() if key != 'docIds'}})
     return {'code': 0, 'message': 'accepted', 'data': {'taskId': task.id, 'total': len(doc_ids)}}
 
 
@@ -407,7 +438,7 @@ def document_index_status(doc_id: int, db: Session = Depends(get_db), user: User
     document = _owned_document(db, doc_id, user.id)
     chunks = _document_artifacts(db, document)[1] if document.parse_artifact_path else []
     try:
-        count = get_collection().count(where={'$and': [{'doc_id': int(doc_id)}, {'index_version': document.index_version}]}) if document.index_version else 0
+        count = indexed_chunk_count(doc_id, document.index_version)
     except Exception as exc:
         raise AppError(503, 50301, 'Vector index unavailable') from exc
     return {'code': 0, 'message': 'ok', 'data': {'indexReady': bool(document.index_ready and count == len(chunks) and count > 0), 'indexVersion': document.index_version, 'expectedChunkCount': len(chunks), 'indexedChunkCount': count}}

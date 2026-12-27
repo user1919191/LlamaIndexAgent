@@ -1,4 +1,5 @@
 import re
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
@@ -85,6 +86,8 @@ class SearchRequest(BaseModel):
 class ExtractRequest(BaseModel):
     docIds: list[StrictInt] | None = None
     dimKeys: list[str] | None = None
+    extractionMode: Literal['RULES', 'RULES_LLM'] = 'RULES_LLM'
+    modelRef: str | None = Field(default=None, max_length=160)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -92,5 +95,7 @@ class ExtractRequest(BaseModel):
 class RetryExtractionRequest(BaseModel):
     dimKeys: list[str] | None = None
     forceRefresh: bool = False
+    extractionMode: Literal['RULES', 'RULES_LLM'] = 'RULES_LLM'
+    modelRef: str | None = Field(default=None, max_length=160)
 
     model_config = ConfigDict(extra="forbid")
